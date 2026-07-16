@@ -50,10 +50,10 @@ subgoal, suspended consumers, replay of old answers to late consumers,
 propagation of new answers, duplicate suppression, scheduling, resource bounds,
 statistics, and the answerless dependency graph.
 
-This boundary is intentionally above unification. Both `fe` and `solcore-rs`
-use persistent but different inference environments and canonicalization rules;
-forcing those into one universal term model would couple the library to one
-language and erase useful invariants.
+This boundary is intentionally above unification. Adapters retain their own
+inference environments and canonicalization rules; forcing them into one
+universal term model would couple the library to a particular language and
+erase useful invariants.
 
 ## Diagnostics
 
@@ -84,6 +84,3 @@ plus finite continuation/answer-key conditions. The default configuration also
 applies generous step, table, and pending-work limits as guards against growing
 programs and fan-out. Use `Config::unbounded()` only when the surrounding
 language enforces equivalent bounds.
-
-See [the design and migration notes](docs/design.md) for concrete mappings from
-the existing `fe` and `solcore-rs` implementations.
