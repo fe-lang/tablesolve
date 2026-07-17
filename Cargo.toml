@@ -2,7 +2,10 @@
 name = "tablesolve"
 version = "0.1.0"
 edition = "2024"
+description = "Reusable proof-forest mechanics for tabled type-class resolution"
 repository = "https://github.com/fe-lang/tablesolve"
+keywords = ["compiler", "type-class", "tabling"]
+categories = ["compilers"]
 license = "Apache-2.0"
 
 [dependencies]
