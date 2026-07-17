@@ -1,5 +1,7 @@
 # `tablesolve`
 
+[![Crates.io](https://img.shields.io/crates/v/tablesolve.svg?logo=rust)](https://crates.io/crates/tablesolve)
+
 Reusable proof-forest mechanics for **tabled type-class resolution**.
 
 The crate implements the generator/consumer/tabling algorithm from Selsam,
