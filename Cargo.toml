@@ -2,6 +2,7 @@
 name = "tablesolve"
 version = "0.1.0"
 edition = "2024"
-repository = "https://github.com/Y-Nak/tablesolve"
+repository = "https://github.com/fe-lang/tablesolve"
+license = "Apache-2.0"
 
 [dependencies]
