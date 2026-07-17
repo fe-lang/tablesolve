@@ -142,11 +142,14 @@ pub trait ResolutionContext {
 /// A canonical table key paired with a mapping back to its caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Canonical<K, R> {
+    /// Canonical identity used to find or create the goal's table.
     pub key: K,
+    /// Mapping from answers in canonical coordinates back to the caller.
     pub rebase: R,
 }
 
 impl<K, R> Canonical<K, R> {
+    /// Pair a canonical table key with its caller-specific answer mapping.
     pub fn new(key: K, rebase: R) -> Self {
         Self { key, rebase }
     }
@@ -159,18 +162,24 @@ impl<K, R> Canonical<K, R> {
 /// inventing or losing its root key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CanonicalizeOutcome<K, B, R> {
+    /// Continue resolution with the canonicalized goal.
     Continue(Canonical<K, B>),
+    /// Preserve the canonicalized goal but stop resolution as incomplete.
     Stop {
+        /// Canonical key and caller mapping discovered before the stop.
         canonical: Canonical<K, B>,
+        /// Adapter-defined reason for stopping.
         reason: R,
     },
 }
 
 impl<K, B, R> CanonicalizeOutcome<K, B, R> {
+    /// Construct a continuing canonicalization outcome.
     pub fn continuing(canonical: Canonical<K, B>) -> Self {
         Self::Continue(canonical)
     }
 
+    /// Construct a stopped canonicalization outcome that retains its key and mapping.
     pub fn stopped(canonical: Canonical<K, B>, reason: R) -> Self {
         Self::Stop { canonical, reason }
     }
@@ -192,11 +201,14 @@ impl<K, B, R> From<Canonical<K, B>> for CanonicalizeOutcome<K, B, R> {
 /// A callback value or a controlled, non-fatal stop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallbackOutcome<T, R> {
+    /// Continue resolution with the callback's value.
     Continue(T),
+    /// Stop resolution as incomplete for the supplied adapter-defined reason.
     Stop(R),
 }
 
 impl<T, R> CallbackOutcome<T, R> {
+    /// Construct a continuing callback outcome.
     pub fn continuing(value: T) -> Self {
         Self::Continue(value)
     }
@@ -221,7 +233,12 @@ pub enum Transition<G, S, A, R> {
     /// applied and must use that state's caller coordinates. The
     /// canonicalization mapping returned for this goal must map answers back to
     /// those same coordinates.
-    Suspend { goal: G, state: S },
+    Suspend {
+        /// Next caller-local goal on which this branch depends.
+        goal: G,
+        /// Partially solved branch state to resume for each subgoal answer.
+        state: S,
+    },
     /// Stop with a partial report rather than misclassifying it as saturated.
     Stop(R),
 }
@@ -295,7 +312,9 @@ impl Default for Limits {
 /// Tabled-engine configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Config {
+    /// Policy used to order generator and resumption work.
     pub scheduling: Scheduling,
+    /// Resource and result bounds applied during resolution.
     pub limits: Limits,
 }
 
@@ -324,14 +343,26 @@ pub enum Completion<R> {
     /// All scheduled generators and consumers reached a fixpoint.
     Saturated,
     /// Enough root answers were found for the caller's requested classification.
-    RootAnswerLimit { limit: usize },
+    RootAnswerLimit {
+        /// Configured root-answer cutoff that was reached.
+        limit: usize,
+    },
     /// The work-item budget was exhausted before saturation.
-    StepLimit { limit: usize },
+    StepLimit {
+        /// Configured maximum number of processed work items.
+        limit: usize,
+    },
     /// A fresh canonical subgoal would have exceeded the table budget.
-    TableLimit { limit: usize },
+    TableLimit {
+        /// Configured maximum number of canonical tables.
+        limit: usize,
+    },
     /// Enqueuing another generator or resumption would exceed the pending-work
     /// budget.
-    PendingWorkLimit { limit: usize },
+    PendingWorkLimit {
+        /// Configured maximum number of queued work items.
+        limit: usize,
+    },
     /// The language adapter requested a controlled, incomplete stop.
     Adapter(R),
 }
@@ -356,13 +387,21 @@ impl<R> Completion<R> {
 /// Stable counters useful for regression tests, telemetry, and diagnostics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Stats {
+    /// Number of distinct canonical goal tables created.
     pub tables_created: usize,
+    /// Number of generator or resumption work items processed.
     pub steps: usize,
+    /// Number of candidate clauses passed to the adapter for matching.
     pub clauses_tried: usize,
+    /// Number of consumer occurrences registered on subgoal tables.
     pub consumers_suspended: usize,
+    /// Number of consumer-answer pairs passed to the adapter for resumption.
     pub resumptions: usize,
+    /// Number of distinct canonical answers admitted across all tables.
     pub answers_added: usize,
+    /// Number of candidate answers rejected by answer-key deduplication.
     pub duplicate_answers: usize,
+    /// Largest number of generator and resumption work items queued at once.
     pub max_pending_work: usize,
 }
 
@@ -375,6 +414,7 @@ pub struct Stats {
 pub struct TableId(usize);
 
 impl TableId {
+    /// Return the table's zero-based creation index within its solve.
     pub const fn index(self) -> usize {
         self.0
     }
@@ -388,6 +428,7 @@ impl TableId {
 pub struct ConsumerId(usize);
 
 impl ConsumerId {
+    /// Return the consumer's zero-based registration index within its solve.
     pub const fn index(self) -> usize {
         self.0
     }
@@ -401,6 +442,7 @@ impl ConsumerId {
 pub struct AnswerId(usize);
 
 impl AnswerId {
+    /// Return the answer's zero-based admission index within its solve.
     pub const fn index(self) -> usize {
         self.0
     }
@@ -412,7 +454,9 @@ impl AnswerId {
 /// admitted answers has two different provenance values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResumeProvenance {
+    /// Consumer occurrence that was resumed.
     pub consumer: ConsumerId,
+    /// Admitted subgoal answer used for the resumption.
     pub answer: AnswerId,
 }
 
@@ -432,17 +476,20 @@ pub struct ReportOptions {
 }
 
 impl ReportOptions {
+    /// Construct options that collect the answerless dependency graph.
     pub const fn new() -> Self {
         Self {
             answerless: AnswerlessMode::DependencyGraph,
         }
     }
 
+    /// Select whether answerless dependency information is collected.
     pub const fn with_answerless(mut self, mode: AnswerlessMode) -> Self {
         self.answerless = mode;
         self
     }
 
+    /// Return the configured answerless reporting mode.
     pub const fn answerless_mode(self) -> AnswerlessMode {
         self.answerless
     }
@@ -457,6 +504,7 @@ impl Default for ReportOptions {
 /// One deduplicated dependency from an answerless parent table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnswerlessEdge<K> {
+    /// Canonical key of the answerless subgoal.
     pub subgoal: K,
     /// Number of distinct registered consumers represented by this edge.
     ///
@@ -473,7 +521,9 @@ pub struct AnswerlessEdge<K> {
 /// collapse cycles, or select a single actionable leaf for its diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnswerlessTable<K> {
+    /// Canonical key of this answerless table.
     pub key: K,
+    /// Deduplicated answerless subgoals with consumers registered by this table.
     pub waiting_on: Vec<AnswerlessEdge<K>>,
 }
 
@@ -482,15 +532,19 @@ pub struct AnswerlessTable<K> {
 /// `Omitted` is intentionally distinct from an empty collected graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnswerlessReport<K> {
+    /// Dependency collection was disabled by [`ReportOptions`].
     Omitted,
+    /// Collected answerless tables and their deduplicated dependencies.
     DependencyGraph(Vec<AnswerlessTable<K>>),
 }
 
 impl<K> AnswerlessReport<K> {
+    /// Whether dependency-graph collection was omitted.
     pub fn is_omitted(&self) -> bool {
         matches!(self, Self::Omitted)
     }
 
+    /// Borrow the collected dependency graph, or return `None` when omitted.
     pub fn as_dependency_graph(&self) -> Option<&[AnswerlessTable<K>]> {
         match self {
             Self::Omitted => None,
@@ -498,6 +552,7 @@ impl<K> AnswerlessReport<K> {
         }
     }
 
+    /// Consume the report and return its dependency graph, or `None` when omitted.
     pub fn into_dependency_graph(self) -> Option<Vec<AnswerlessTable<K>>> {
         match self {
             Self::Omitted => None,
@@ -515,7 +570,9 @@ pub struct Report<K, O, R> {
     /// original caller. `Output` values are not deduplicated again, so adapters
     /// should preserve answer identity across rebasing or post-process them.
     pub answers: Vec<O>,
+    /// Reason resolution saturated or stopped with a partial result.
     pub completion: Completion<R>,
+    /// Work and result counters accumulated during the solve.
     pub stats: Stats,
     /// Optional answerless dependency graph in table creation order.
     ///
@@ -551,6 +608,7 @@ impl<K, O, R> Report<K, O, R> {
         self.answers_complete()
     }
 
+    /// Whether an engine-owned resource bound stopped resolution.
     pub fn resource_exhausted(&self) -> bool {
         self.completion.resource_exhausted()
     }
@@ -572,64 +630,115 @@ pub enum Event<'a, C>
 where
     C: ResolutionContext,
 {
+    /// A canonical table was created after its clauses were enumerated.
     TableCreated {
+        /// Identifier assigned to the new table.
         table_id: TableId,
+        /// Canonical key stored by the table.
         key: &'a C::Key,
+        /// Number of clauses returned by the adapter for this table.
         clause_count: usize,
     },
+    /// A generator is about to ask the adapter to apply one clause.
     ClauseAttempt {
+        /// Identifier of the table whose generator is advancing.
         table_id: TableId,
+        /// Canonical goal against which the clause will be matched.
         key: &'a C::Key,
+        /// Candidate clause about to be passed to [`ResolutionContext::apply_clause`].
         clause: &'a C::Clause,
     },
+    /// A clause attempt returned [`Transition::Reject`].
     ClauseRejected {
+        /// Identifier of the table whose clause was rejected.
         table_id: TableId,
+        /// Canonical goal against which the rejected clause was matched.
         key: &'a C::Key,
     },
+    /// A branch registered a consumer on a canonical subgoal table.
     Suspended {
+        /// Identifier assigned to this suspension occurrence.
         consumer_id: ConsumerId,
+        /// Consumer-answer pair whose resumption produced this suspension, if any.
         predecessor: Option<ResumeProvenance>,
+        /// Identifier of the table whose branch suspended.
         parent_table_id: TableId,
+        /// Identifier of the table that will supply answers to the consumer.
         subgoal_table_id: TableId,
+        /// Canonical key of the table whose branch suspended.
         parent: &'a C::Key,
+        /// Canonical key of the subgoal table supplying answers.
         subgoal: &'a C::Key,
+        /// Partially solved adapter state retained by the consumer.
         state: &'a C::State,
+        /// Mapping from canonical subgoal answers into the consumer's coordinates.
         rebase: &'a C::Rebase,
     },
+    /// A consumer is about to be resumed with one admitted subgoal answer.
     ResumeAttempt {
+        /// Identifier of the consumer being resumed.
         consumer_id: ConsumerId,
+        /// Identifier of the admitted answer used for this attempt.
         answer_id: AnswerId,
+        /// Identifier of the consumer's parent table.
         parent_table_id: TableId,
+        /// Identifier of the table that owns the answer.
         subgoal_table_id: TableId,
+        /// Canonical key of the consumer's parent table.
         parent: &'a C::Key,
+        /// Canonical key of the table that owns the answer.
         subgoal: &'a C::Key,
+        /// Partially solved adapter state being resumed.
         state: &'a C::State,
+        /// Mapping from the canonical answer into the consumer's coordinates.
         rebase: &'a C::Rebase,
+        /// Canonical answer about to be passed to [`ResolutionContext::resume`].
         answer: &'a C::Answer,
     },
+    /// A consumer resumption returned [`Transition::Reject`].
     ResumeRejected {
+        /// Identifier of the rejected consumer occurrence.
         consumer_id: ConsumerId,
+        /// Identifier of the answer rejected by that consumer.
         answer_id: AnswerId,
+        /// Identifier of the consumer's parent table.
         parent_table_id: TableId,
+        /// Identifier of the table that owns the rejected answer.
         subgoal_table_id: TableId,
+        /// Canonical key of the consumer's parent table.
         parent: &'a C::Key,
+        /// Canonical key of the table that owns the rejected answer.
         subgoal: &'a C::Key,
     },
+    /// A candidate answer had a new answer key and was admitted to its table.
     AnswerAdded {
+        /// Identifier of the table receiving the answer.
         table_id: TableId,
+        /// Identifier assigned to the admitted answer.
         answer_id: AnswerId,
+        /// Consumer-answer pair that produced the answer, or `None` for a generator.
         produced_by: Option<ResumeProvenance>,
+        /// Canonical key of the table receiving the answer.
         key: &'a C::Key,
+        /// Canonical answer admitted to the table.
         answer: &'a C::Answer,
     },
+    /// A candidate answer had an answer key already admitted to its table.
     DuplicateAnswer {
+        /// Identifier of the table that already contains the answer key.
         table_id: TableId,
+        /// Identifier of the previously admitted answer with the same key.
         existing_answer_id: AnswerId,
+        /// Consumer-answer pair that produced the duplicate, or `None` for a generator.
         produced_by: Option<ResumeProvenance>,
+        /// Canonical key of the table that rejected the duplicate.
         key: &'a C::Key,
+        /// Candidate answer rejected by answer-key deduplication.
         answer: &'a C::Answer,
     },
+    /// Resolution recorded its first non-saturated completion reason.
     Stopped {
+        /// Completion reason that will be returned in the final report.
         completion: &'a Completion<C::StopReason>,
     },
 }
@@ -640,6 +749,10 @@ pub trait Observer<C>
 where
     C: ResolutionContext,
 {
+    /// Receive one structural event during resolution.
+    ///
+    /// References in `event` are valid only for this call. Implementations that
+    /// need a durable trace must clone or translate the relevant values.
     fn observe(&mut self, event: Event<'_, C>);
 }
 
