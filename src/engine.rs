@@ -1,7 +1,13 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     hash::Hash,
 };
+
+/// Result type returned by [`ResolutionContext::canonicalize`].
+pub type CanonicalizeResult<K, B, R, E> = Result<CanonicalizeOutcome<K, B, R>, E>;
+
+/// Result type returned by [`ResolutionContext::clauses`].
+pub type ClausesResult<C, R, E> = Result<CallbackOutcome<Vec<C>, R>, E>;
 
 /// The language-specific operations needed by the tabled search engine.
 ///
@@ -29,6 +35,11 @@ use std::{
 ///   term-size assumption, only finitely many reachable continuation steps may
 ///   be produced. Re-suspending an unchanged state on the same goal forever is
 ///   invalid even though the goal table itself is finite.
+/// - Every goal returned in [`Transition::Suspend`] must be expressed in the
+///   caller coordinates paired with its `State`, after applying every
+///   substitution and unification accumulated by that branch. Returning a
+///   stale pre-unification goal can make canonical table sharing and candidate
+///   indexing unsound. The engine cannot validate this invariant.
 /// - Answer keys must satisfy the congruence documented on [`answer_key`](Self::answer_key).
 /// - Observer callbacks and interior adapter caches must not change search
 ///   semantics during the run.
@@ -57,14 +68,24 @@ pub trait ResolutionContext {
 
     /// Canonicalize a goal for table lookup and retain how answers map back to
     /// the goal's caller.
+    ///
+    /// Return [`CanonicalizeOutcome::Stop`] when this callback discovers a
+    /// controlled bound. The stopped outcome must still contain the real
+    /// canonical key and caller mapping so the engine can build a valid report.
     fn canonicalize(
         &mut self,
         goal: Self::Goal,
-    ) -> Result<Canonical<Self::Key, Self::Rebase>, Self::Error>;
+    ) -> CanonicalizeResult<Self::Key, Self::Rebase, Self::StopReason, Self::Error>;
 
     /// Return clauses applicable to `key`, in language-defined resolution
     /// order. Indexing, local givens, defaults, and coherence rules belong here.
-    fn clauses(&mut self, key: &Self::Key) -> Result<Vec<Self::Clause>, Self::Error>;
+    ///
+    /// Use [`CallbackOutcome::Stop`] for a bound discovered while performing
+    /// this callback. External cancellation belongs in [`check_stop`](Self::check_stop).
+    fn clauses(
+        &mut self,
+        key: &Self::Key,
+    ) -> ClausesResult<Self::Clause, Self::StopReason, Self::Error>;
 
     /// Match and instantiate one clause against `key`.
     fn apply_clause(
@@ -107,11 +128,12 @@ pub trait ResolutionContext {
     /// evidence or allocation identities unless they affect resumption.
     fn answer_key(&self, key: &Self::Key, answer: &Self::Answer) -> Self::AnswerKey;
 
-    /// Cooperatively request an incomplete stop at the next engine boundary.
+    /// Poll externally changing state at an engine work-item boundary.
     ///
-    /// Adapters that can return [`Transition::Stop`] directly usually need not
-    /// override this. It is useful when cancellation or a bound is noticed by
-    /// `canonicalize` or `clauses`, whose return values are not transitions.
+    /// This is intended for IDE cancellation or a quota controlled outside the
+    /// current callback. Bounds discovered inside `canonicalize`, `clauses`,
+    /// `apply_clause`, or `resume` should be returned directly from that
+    /// callback instead.
     fn check_stop(&mut self) -> Option<Self::StopReason> {
         None
     }
@@ -130,6 +152,62 @@ impl<K, R> Canonical<K, R> {
     }
 }
 
+/// The result of canonicalizing a goal.
+///
+/// Even a controlled stop carries the canonical key and caller mapping. This
+/// lets a root canonicalization stop produce a normal [`Report`] without
+/// inventing or losing its root key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CanonicalizeOutcome<K, B, R> {
+    Continue(Canonical<K, B>),
+    Stop {
+        canonical: Canonical<K, B>,
+        reason: R,
+    },
+}
+
+impl<K, B, R> CanonicalizeOutcome<K, B, R> {
+    pub fn continuing(canonical: Canonical<K, B>) -> Self {
+        Self::Continue(canonical)
+    }
+
+    pub fn stopped(canonical: Canonical<K, B>, reason: R) -> Self {
+        Self::Stop { canonical, reason }
+    }
+
+    fn into_parts(self) -> (Canonical<K, B>, Option<R>) {
+        match self {
+            Self::Continue(canonical) => (canonical, None),
+            Self::Stop { canonical, reason } => (canonical, Some(reason)),
+        }
+    }
+}
+
+impl<K, B, R> From<Canonical<K, B>> for CanonicalizeOutcome<K, B, R> {
+    fn from(canonical: Canonical<K, B>) -> Self {
+        Self::Continue(canonical)
+    }
+}
+
+/// A callback value or a controlled, non-fatal stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallbackOutcome<T, R> {
+    Continue(T),
+    Stop(R),
+}
+
+impl<T, R> CallbackOutcome<T, R> {
+    pub fn continuing(value: T) -> Self {
+        Self::Continue(value)
+    }
+}
+
+impl<T, R> From<T> for CallbackOutcome<T, R> {
+    fn from(value: T) -> Self {
+        Self::Continue(value)
+    }
+}
+
 /// The result of advancing a generator or consumer once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transition<G, S, A, R> {
@@ -138,6 +216,11 @@ pub enum Transition<G, S, A, R> {
     /// The branch has proved its ancestor goal.
     Answer(A),
     /// The branch depends on another goal and must be resumed for each answer.
+    ///
+    /// `goal` must have every substitution/unification accumulated in `state`
+    /// applied and must use that state's caller coordinates. The
+    /// canonicalization mapping returned for this goal must map answers back to
+    /// those same coordinates.
     Suspend { goal: G, state: S },
     /// Stop with a partial report rather than misclassifying it as saturated.
     Stop(R),
@@ -283,6 +366,105 @@ pub struct Stats {
     pub max_pending_work: usize,
 }
 
+/// A table identifier stable only within one solve.
+///
+/// IDs are assigned in creation order. They are opaque correlation tokens for
+/// observers, not persistent identities and not stable across schedulers or
+/// separate calls to `solve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TableId(usize);
+
+impl TableId {
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// A suspension occurrence identifier stable only within one solve.
+///
+/// Every registered consumer receives a distinct ID, even when another
+/// consumer has the same parent and canonical subgoal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ConsumerId(usize);
+
+impl ConsumerId {
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// An admitted canonical answer identifier stable only within one solve.
+///
+/// Duplicate candidates do not receive a fresh ID; their observer event points
+/// at the already admitted answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AnswerId(usize);
+
+impl AnswerId {
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// The resume operation that produced a continuation or answer.
+///
+/// The pair identifies one exact branch: the same consumer resumed by two
+/// admitted answers has two different provenance values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ResumeProvenance {
+    pub consumer: ConsumerId,
+    pub answer: AnswerId,
+}
+
+/// Whether to collect answerless dependency information.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnswerlessMode {
+    /// Skip dependency-graph post-processing and its key cloning/hashing.
+    Omit,
+    /// Collect the deduplicated answerless table dependency graph.
+    DependencyGraph,
+}
+
+/// Optional report post-processing independent of search semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReportOptions {
+    answerless: AnswerlessMode,
+}
+
+impl ReportOptions {
+    pub const fn new() -> Self {
+        Self {
+            answerless: AnswerlessMode::DependencyGraph,
+        }
+    }
+
+    pub const fn with_answerless(mut self, mode: AnswerlessMode) -> Self {
+        self.answerless = mode;
+        self
+    }
+
+    pub const fn answerless_mode(self) -> AnswerlessMode {
+        self.answerless
+    }
+}
+
+impl Default for ReportOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One deduplicated dependency from an answerless parent table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerlessEdge<K> {
+    pub subgoal: K,
+    /// Number of distinct registered consumers represented by this edge.
+    ///
+    /// This aggregate is not continuation lineage. Use the observer's
+    /// `ConsumerId` and `ResumeProvenance` events when exact branches matter.
+    pub consumer_count: usize,
+}
+
 /// One answerless table and the answerless subgoals on which its consumers are
 /// still suspended.
 ///
@@ -292,7 +474,36 @@ pub struct Stats {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnswerlessTable<K> {
     pub key: K,
-    pub waiting_on: Vec<K>,
+    pub waiting_on: Vec<AnswerlessEdge<K>>,
+}
+
+/// Answerless diagnostics requested for a solve.
+///
+/// `Omitted` is intentionally distinct from an empty collected graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswerlessReport<K> {
+    Omitted,
+    DependencyGraph(Vec<AnswerlessTable<K>>),
+}
+
+impl<K> AnswerlessReport<K> {
+    pub fn is_omitted(&self) -> bool {
+        matches!(self, Self::Omitted)
+    }
+
+    pub fn as_dependency_graph(&self) -> Option<&[AnswerlessTable<K>]> {
+        match self {
+            Self::Omitted => None,
+            Self::DependencyGraph(graph) => Some(graph),
+        }
+    }
+
+    pub fn into_dependency_graph(self) -> Option<Vec<AnswerlessTable<K>>> {
+        match self {
+            Self::Omitted => None,
+            Self::DependencyGraph(graph) => Some(graph),
+        }
+    }
 }
 
 /// The result of one tabled-resolution run.
@@ -306,12 +517,12 @@ pub struct Report<K, O, R> {
     pub answers: Vec<O>,
     pub completion: Completion<R>,
     pub stats: Stats,
-    /// Answerless portion of the dependency graph in table creation order.
+    /// Optional answerless dependency graph in table creation order.
     ///
     /// This is a proven failure graph only when resolution saturated without a
     /// root answer. Otherwise it is a partial snapshot that may include failed
     /// alternatives beside a successful root proof.
-    pub answerless: Vec<AnswerlessTable<K>>,
+    pub answerless: AnswerlessReport<K>,
 }
 
 /// The report type produced by a particular [`ResolutionContext`].
@@ -325,8 +536,19 @@ pub type SolveReport<C> = Report<
 pub type SolveResult<C> = Result<SolveReport<C>, <C as ResolutionContext>::Error>;
 
 impl<K, O, R> Report<K, O, R> {
-    pub fn is_saturated(&self) -> bool {
+    /// Whether `answers` is the complete saturated root answer set.
+    pub fn answers_complete(&self) -> bool {
         self.completion.is_saturated()
+    }
+
+    /// Whether saturation proves that the root has no answer.
+    pub fn proves_no_answer(&self) -> bool {
+        self.answers_complete() && self.answers.is_empty()
+    }
+
+    /// Alias for [`answers_complete`](Self::answers_complete).
+    pub fn is_saturated(&self) -> bool {
+        self.answers_complete()
     }
 
     pub fn resource_exhausted(&self) -> bool {
@@ -339,41 +561,71 @@ impl<K, O, R> Report<K, O, R> {
 /// Observers are the optional high-detail diagnostics boundary. Production
 /// callers can use `()` for no overhead beyond the callback dispatch, while a
 /// compiler can retain only source-bearing events relevant to an error.
+///
+/// All IDs are opaque and scoped to one solve. `predecessor` and `produced_by`
+/// correlate a continuation with the exact consumer-answer resume that created
+/// it. References to keys, clauses, states, rebasing mappings, and answers are
+/// valid only for the duration of [`Observer::observe`]. Clone or translate any
+/// data needed after the callback; neither the event stream nor [`Report`]
+/// retains `State` or `Rebase` values.
 pub enum Event<'a, C>
 where
     C: ResolutionContext,
 {
     TableCreated {
+        table_id: TableId,
         key: &'a C::Key,
         clause_count: usize,
     },
     ClauseAttempt {
+        table_id: TableId,
         key: &'a C::Key,
         clause: &'a C::Clause,
     },
     ClauseRejected {
+        table_id: TableId,
         key: &'a C::Key,
     },
     Suspended {
+        consumer_id: ConsumerId,
+        predecessor: Option<ResumeProvenance>,
+        parent_table_id: TableId,
+        subgoal_table_id: TableId,
         parent: &'a C::Key,
         subgoal: &'a C::Key,
         state: &'a C::State,
+        rebase: &'a C::Rebase,
     },
     ResumeAttempt {
+        consumer_id: ConsumerId,
+        answer_id: AnswerId,
+        parent_table_id: TableId,
+        subgoal_table_id: TableId,
         parent: &'a C::Key,
         subgoal: &'a C::Key,
         state: &'a C::State,
+        rebase: &'a C::Rebase,
         answer: &'a C::Answer,
     },
     ResumeRejected {
+        consumer_id: ConsumerId,
+        answer_id: AnswerId,
+        parent_table_id: TableId,
+        subgoal_table_id: TableId,
         parent: &'a C::Key,
         subgoal: &'a C::Key,
     },
     AnswerAdded {
+        table_id: TableId,
+        answer_id: AnswerId,
+        produced_by: Option<ResumeProvenance>,
         key: &'a C::Key,
         answer: &'a C::Answer,
     },
     DuplicateAnswer {
+        table_id: TableId,
+        existing_answer_id: AnswerId,
+        produced_by: Option<ResumeProvenance>,
         key: &'a C::Key,
         answer: &'a C::Answer,
     },
@@ -404,7 +656,20 @@ pub fn solve<C>(context: &mut C, goal: C::Goal, config: Config) -> SolveResult<C
 where
     C: ResolutionContext,
 {
-    solve_with_observer(context, goal, config, &mut ())
+    solve_with_options(context, goal, config, ReportOptions::default())
+}
+
+/// Solve with report post-processing options and the default no-op observer.
+pub fn solve_with_options<C>(
+    context: &mut C,
+    goal: C::Goal,
+    config: Config,
+    options: ReportOptions,
+) -> SolveResult<C>
+where
+    C: ResolutionContext,
+{
+    solve_with_observer_and_options(context, goal, config, options, &mut ())
 }
 
 /// Solve while emitting structural events to `observer`.
@@ -418,13 +683,31 @@ where
     C: ResolutionContext,
     O: Observer<C>,
 {
+    solve_with_observer_and_options(context, goal, config, ReportOptions::default(), observer)
+}
+
+/// Solve with both structural observation and report post-processing options.
+pub fn solve_with_observer_and_options<C, O>(
+    context: &mut C,
+    goal: C::Goal,
+    config: Config,
+    options: ReportOptions,
+    observer: &mut O,
+) -> SolveResult<C>
+where
+    C: ResolutionContext,
+    O: Observer<C>,
+{
+    let (canonical, callback_stop) = context.canonicalize(goal)?.into_parts();
     let Canonical {
         key: root,
         rebase: root_rebase,
-    } = context.canonicalize(goal)?;
-    let mut engine = Engine::new(context, observer, root.clone(), config);
+    } = canonical;
+    let mut engine = Engine::new(context, observer, root.clone(), config, options);
 
-    if let Some(reason) = engine.context.check_stop() {
+    if let Some(reason) = callback_stop {
+        engine.stop(Completion::Adapter(reason));
+    } else if let Some(reason) = engine.context.check_stop() {
         engine.stop(Completion::Adapter(reason));
     } else if config.limits.max_root_answers == Some(0) {
         engine.stop(Completion::RootAnswerLimit { limit: 0 });
@@ -445,11 +728,15 @@ where
     observer: &'a mut O,
     root: C::Key,
     config: Config,
+    options: ReportOptions,
     table: HashMap<C::Key, TableEntry<C>>,
     table_order: Vec<C::Key>,
     work: WorkQueues<C>,
     completion: Option<Completion<C::StopReason>>,
     stats: Stats,
+    next_table_id: usize,
+    next_consumer_id: usize,
+    next_answer_id: usize,
 }
 
 impl<'a, C, O> Engine<'a, C, O>
@@ -457,17 +744,27 @@ where
     C: ResolutionContext,
     O: Observer<C>,
 {
-    fn new(context: &'a mut C, observer: &'a mut O, root: C::Key, config: Config) -> Self {
+    fn new(
+        context: &'a mut C,
+        observer: &'a mut O,
+        root: C::Key,
+        config: Config,
+        options: ReportOptions,
+    ) -> Self {
         Self {
             context,
             observer,
             root,
             config,
+            options,
             table: HashMap::new(),
             table_order: Vec::new(),
             work: WorkQueues::new(config.scheduling),
             completion: None,
             stats: Stats::default(),
+            next_table_id: 0,
+            next_consumer_id: 0,
+            next_answer_id: 0,
         }
     }
 
@@ -501,41 +798,55 @@ where
         Ok(())
     }
 
-    fn ensure_entry(&mut self, key: C::Key) -> Result<(), C::Error> {
-        if self.table.contains_key(&key) || self.completion.is_some() {
-            return Ok(());
+    fn ensure_entry(&mut self, key: C::Key) -> Result<Option<TableId>, C::Error> {
+        if let Some(entry) = self.table.get(&key) {
+            return Ok(Some(entry.id));
+        }
+        if self.completion.is_some() {
+            return Ok(None);
         }
         if let Some(limit) = self.config.limits.max_tables
             && self.table.len() >= limit
         {
             self.stop(Completion::TableLimit { limit });
-            return Ok(());
+            return Ok(None);
         }
 
-        let clauses = self.context.clauses(&key)?;
-        if let Some(reason) = self.context.check_stop() {
-            self.stop(Completion::Adapter(reason));
-            return Ok(());
-        }
+        let clauses = match self.context.clauses(&key)? {
+            CallbackOutcome::Continue(clauses) => clauses,
+            CallbackOutcome::Stop(reason) => {
+                self.stop(Completion::Adapter(reason));
+                return Ok(None);
+            }
+        };
+        let table_id = TableId(self.next_table_id);
+        self.next_table_id += 1;
         let clause_count = clauses.len();
         self.observer.observe(Event::TableCreated {
+            table_id,
             key: &key,
             clause_count,
         });
-        self.table.insert(key.clone(), TableEntry::new());
-        self.table_order.push(key.clone());
+        self.table.insert(key.clone(), TableEntry::new(table_id));
+        if self.options.answerless == AnswerlessMode::DependencyGraph {
+            self.table_order.push(key.clone());
+        }
         self.stats.tables_created += 1;
-        self.push_generator(GeneratorNode {
+        if !self.push_generator(GeneratorNode {
+            table_id,
             key,
             clauses: clauses.into(),
-        });
-        Ok(())
+        }) {
+            return Ok(None);
+        }
+        Ok(Some(table_id))
     }
 
     fn step_generator(&mut self, mut node: GeneratorNode<C>) -> Result<(), C::Error> {
         let Some(clause) = node.clauses.pop_front() else {
             return Ok(());
         };
+        let table_id = node.table_id;
         let key = node.key.clone();
         if !node.clauses.is_empty() {
             self.push_generator(node);
@@ -543,65 +854,98 @@ where
 
         self.stats.clauses_tried += 1;
         self.observer.observe(Event::ClauseAttempt {
+            table_id,
             key: &key,
             clause: &clause,
         });
         let transition = self.context.apply_clause(&key, clause)?;
         if matches!(transition, Transition::Reject) {
-            self.observer.observe(Event::ClauseRejected { key: &key });
+            self.observer.observe(Event::ClauseRejected {
+                table_id,
+                key: &key,
+            });
             return Ok(());
         }
-        self.handle_transition(key, transition)
+        self.handle_transition(table_id, key, transition, None)
     }
 
-    fn step_consumer(&mut self, consumer: Consumer<C>, answer: C::Answer) -> Result<(), C::Error> {
+    fn step_consumer(
+        &mut self,
+        consumer: Consumer<C>,
+        answer: StoredAnswer<C::Answer>,
+    ) -> Result<(), C::Error> {
         self.stats.resumptions += 1;
         self.observer.observe(Event::ResumeAttempt {
+            consumer_id: consumer.id,
+            answer_id: answer.id,
+            parent_table_id: consumer.parent_table_id,
+            subgoal_table_id: consumer.subgoal_table_id,
             parent: &consumer.parent,
             subgoal: &consumer.waiting_on,
             state: &consumer.state,
-            answer: &answer,
+            rebase: &consumer.rebase,
+            answer: &answer.value,
         });
+        let provenance = ResumeProvenance {
+            consumer: consumer.id,
+            answer: answer.id,
+        };
+        let parent_table_id = consumer.parent_table_id;
+        let subgoal_table_id = consumer.subgoal_table_id;
         let parent = consumer.parent.clone();
         let waiting_on = consumer.waiting_on.clone();
-        let transition = self
-            .context
-            .resume(&parent, consumer.state, answer, consumer.rebase)?;
+        let transition =
+            self.context
+                .resume(&parent, consumer.state, answer.value, consumer.rebase)?;
         if matches!(transition, Transition::Reject) {
             self.observer.observe(Event::ResumeRejected {
+                consumer_id: provenance.consumer,
+                answer_id: provenance.answer,
+                parent_table_id,
+                subgoal_table_id,
                 parent: &parent,
                 subgoal: &waiting_on,
             });
             return Ok(());
         }
-        self.handle_transition(parent, transition)
+        self.handle_transition(parent_table_id, parent, transition, Some(provenance))
     }
 
     fn handle_transition(
         &mut self,
+        parent_table_id: TableId,
         parent: C::Key,
         transition: ContextTransition<C>,
+        predecessor: Option<ResumeProvenance>,
     ) -> Result<(), C::Error> {
         match transition {
             Transition::Reject => unreachable!("rejections are handled by the producing step"),
-            Transition::Answer(answer) => self.produce_answer(parent, answer),
+            Transition::Answer(answer) => {
+                self.produce_answer(parent_table_id, parent, answer, predecessor);
+            }
             Transition::Suspend { goal, state } => {
-                let Canonical { key, rebase } = self.context.canonicalize(goal)?;
-                if let Some(reason) = self.context.check_stop() {
+                let (canonical, callback_stop) = self.context.canonicalize(goal)?.into_parts();
+                let Canonical { key, rebase } = canonical;
+                if let Some(reason) = callback_stop {
                     self.stop(Completion::Adapter(reason));
                     return Ok(());
                 }
-                self.ensure_entry(key.clone())?;
-                if self.completion.is_some() {
+                let Some(subgoal_table_id) = self.ensure_entry(key.clone())? else {
                     return Ok(());
-                }
+                };
 
+                let consumer_id = ConsumerId(self.next_consumer_id);
+                self.next_consumer_id += 1;
                 let consumer = Consumer {
+                    id: consumer_id,
+                    parent_table_id,
+                    subgoal_table_id,
                     parent,
                     waiting_on: key.clone(),
                     state,
                     rebase,
                 };
+                self.stats.consumers_suspended += 1;
                 let answer_count = {
                     let entry = self
                         .table
@@ -611,11 +955,15 @@ where
                     entry.consumers.push(consumer.clone());
                     answer_count
                 };
-                self.stats.consumers_suspended += 1;
                 self.observer.observe(Event::Suspended {
+                    consumer_id,
+                    predecessor,
+                    parent_table_id,
+                    subgoal_table_id,
                     parent: &consumer.parent,
                     subgoal: &consumer.waiting_on,
                     state: &consumer.state,
+                    rebase: &consumer.rebase,
                 });
                 for index in 0..answer_count {
                     let answer = self.table[&key].answers[index].clone();
@@ -629,41 +977,64 @@ where
         Ok(())
     }
 
-    fn produce_answer(&mut self, key: C::Key, answer: C::Answer) {
+    fn produce_answer(
+        &mut self,
+        table_id: TableId,
+        key: C::Key,
+        answer: C::Answer,
+        produced_by: Option<ResumeProvenance>,
+    ) {
         let answer_key = self.context.answer_key(&key, &answer);
-        let duplicate = self
+        let existing_answer_id = self
             .table
             .get(&key)
             .expect("answers belong to an existing table")
             .answer_keys
-            .contains(&answer_key);
-        if duplicate {
+            .get(&answer_key)
+            .copied();
+        if let Some(existing_answer_id) = existing_answer_id {
             self.stats.duplicate_answers += 1;
             self.observer.observe(Event::DuplicateAnswer {
+                table_id,
+                existing_answer_id,
+                produced_by,
                 key: &key,
                 answer: &answer,
             });
             return;
         }
 
+        let answer_id = AnswerId(self.next_answer_id);
+        self.next_answer_id += 1;
         self.observer.observe(Event::AnswerAdded {
+            table_id,
+            answer_id,
+            produced_by,
             key: &key,
             answer: &answer,
         });
+        let stored_answer = StoredAnswer {
+            id: answer_id,
+            value: answer,
+        };
         let consumer_count = {
             let entry = self
                 .table
                 .get_mut(&key)
                 .expect("answers belong to an existing table");
-            let inserted = entry.answer_keys.insert(answer_key);
-            debug_assert!(inserted, "duplicate answer was checked before insertion");
-            entry.answers.push(answer.clone());
+            debug_assert_eq!(entry.id, table_id);
+            let previous = entry.answer_keys.insert(answer_key, answer_id);
+            debug_assert!(
+                previous.is_none(),
+                "duplicate answer was checked before insertion"
+            );
+            entry.answers.push(stored_answer.clone());
             entry.consumers.len()
         };
         self.stats.answers_added += 1;
         for index in 0..consumer_count {
             let consumer = self.table[&key].consumers[index].clone();
-            if !self.push_resume(consumer, answer.clone()) {
+            if !self.push_resume(consumer, stored_answer.clone()) {
                 break;
             }
         }
@@ -686,7 +1057,7 @@ where
         true
     }
 
-    fn push_resume(&mut self, consumer: Consumer<C>, answer: C::Answer) -> bool {
+    fn push_resume(&mut self, consumer: Consumer<C>, answer: StoredAnswer<C::Answer>) -> bool {
         if !self.reserve_pending_slot() {
             return false;
         }
@@ -729,10 +1100,15 @@ where
             .unwrap_or_default();
         let mut answers = Vec::with_capacity(raw_answers.len());
         for answer in &raw_answers {
-            answers.push(self.context.rebase_answer(answer, &root_rebase)?);
+            answers.push(self.context.rebase_answer(&answer.value, &root_rebase)?);
         }
 
-        let answerless = self.answerless_tables();
+        let answerless = match self.options.answerless {
+            AnswerlessMode::Omit => AnswerlessReport::Omitted,
+            AnswerlessMode::DependencyGraph => {
+                AnswerlessReport::DependencyGraph(self.answerless_tables())
+            }
+        };
         let completion = self.completion.unwrap_or(Completion::Saturated);
         Ok(Report {
             root: self.root,
@@ -744,33 +1120,51 @@ where
     }
 
     fn answerless_tables(&self) -> Vec<AnswerlessTable<C::Key>> {
-        let mut outgoing: HashMap<C::Key, Vec<C::Key>> = HashMap::new();
-        let mut seen_edges: HashSet<(C::Key, C::Key)> = HashSet::new();
-        for subgoal in &self.table_order {
-            let entry = &self.table[subgoal];
-            if !entry.answers.is_empty() {
+        debug_assert_eq!(self.table_order.len(), self.next_table_id);
+        let answerless_by_id = self
+            .table_order
+            .iter()
+            .map(|key| self.table[key].answers.is_empty())
+            .collect::<Vec<_>>();
+        let mut edge_counts = HashMap::<(TableId, TableId), usize>::new();
+        let mut edge_order = Vec::new();
+
+        for subgoal_key in &self.table_order {
+            let entry = &self.table[subgoal_key];
+            if !answerless_by_id[entry.id.index()] {
                 continue;
             }
             for consumer in &entry.consumers {
-                if !self.table[&consumer.parent].answers.is_empty() {
+                if !answerless_by_id[consumer.parent_table_id.index()] {
                     continue;
                 }
-                let edge = (consumer.parent.clone(), subgoal.clone());
-                if seen_edges.insert(edge) {
-                    outgoing
-                        .entry(consumer.parent.clone())
-                        .or_default()
-                        .push(subgoal.clone());
+                let edge = (consumer.parent_table_id, consumer.subgoal_table_id);
+                if let Some(count) = edge_counts.get_mut(&edge) {
+                    *count += 1;
+                } else {
+                    edge_counts.insert(edge, 1);
+                    edge_order.push(edge);
                 }
             }
         }
 
+        let mut outgoing = (0..self.next_table_id)
+            .map(|_| Vec::new())
+            .collect::<Vec<Vec<AnswerlessEdge<C::Key>>>>();
+        for (parent, subgoal) in edge_order {
+            outgoing[parent.index()].push(AnswerlessEdge {
+                subgoal: self.table_order[subgoal.index()].clone(),
+                consumer_count: edge_counts[&(parent, subgoal)],
+            });
+        }
+
         self.table_order
             .iter()
-            .filter(|key| self.table[*key].answers.is_empty())
-            .map(|key| AnswerlessTable {
+            .enumerate()
+            .filter(|(index, _)| answerless_by_id[*index])
+            .map(|(index, key)| AnswerlessTable {
                 key: key.clone(),
-                waiting_on: outgoing.remove(key).unwrap_or_default(),
+                waiting_on: std::mem::take(&mut outgoing[index]),
             })
             .collect()
     }
@@ -780,8 +1174,9 @@ struct TableEntry<C>
 where
     C: ResolutionContext,
 {
-    answers: Vec<C::Answer>,
-    answer_keys: HashSet<C::AnswerKey>,
+    id: TableId,
+    answers: Vec<StoredAnswer<C::Answer>>,
+    answer_keys: HashMap<C::AnswerKey, AnswerId>,
     consumers: Vec<Consumer<C>>,
 }
 
@@ -789,11 +1184,29 @@ impl<C> TableEntry<C>
 where
     C: ResolutionContext,
 {
-    fn new() -> Self {
+    fn new(id: TableId) -> Self {
         Self {
+            id,
             answers: Vec::new(),
-            answer_keys: HashSet::new(),
+            answer_keys: HashMap::new(),
             consumers: Vec::new(),
+        }
+    }
+}
+
+struct StoredAnswer<A> {
+    id: AnswerId,
+    value: A,
+}
+
+impl<A> Clone for StoredAnswer<A>
+where
+    A: Clone,
+{
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            value: self.value.clone(),
         }
     }
 }
@@ -802,6 +1215,7 @@ struct GeneratorNode<C>
 where
     C: ResolutionContext,
 {
+    table_id: TableId,
     key: C::Key,
     clauses: VecDeque<C::Clause>,
 }
@@ -810,6 +1224,9 @@ struct Consumer<C>
 where
     C: ResolutionContext,
 {
+    id: ConsumerId,
+    parent_table_id: TableId,
+    subgoal_table_id: TableId,
     parent: C::Key,
     waiting_on: C::Key,
     state: C::State,
@@ -822,6 +1239,9 @@ where
 {
     fn clone(&self) -> Self {
         Self {
+            id: self.id,
+            parent_table_id: self.parent_table_id,
+            subgoal_table_id: self.subgoal_table_id,
             parent: self.parent.clone(),
             waiting_on: self.waiting_on.clone(),
             state: self.state.clone(),
@@ -837,7 +1257,7 @@ where
     Generator(GeneratorNode<C>),
     Resume {
         consumer: Consumer<C>,
-        answer: C::Answer,
+        answer: StoredAnswer<C::Answer>,
     },
 }
 
@@ -847,7 +1267,7 @@ where
 {
     DepthFirst {
         generators: Vec<GeneratorNode<C>>,
-        resumptions: Vec<(Consumer<C>, C::Answer)>,
+        resumptions: Vec<(Consumer<C>, StoredAnswer<C::Answer>)>,
     },
     Fair(VecDeque<WorkItem<C>>),
 }
@@ -873,7 +1293,7 @@ where
         }
     }
 
-    fn push_resume(&mut self, consumer: Consumer<C>, answer: C::Answer) {
+    fn push_resume(&mut self, consumer: Consumer<C>, answer: StoredAnswer<C::Answer>) {
         match self {
             Self::DepthFirst { resumptions, .. } => resumptions.push((consumer, answer)),
             Self::Fair(queue) => queue.push_back(WorkItem::Resume { consumer, answer }),

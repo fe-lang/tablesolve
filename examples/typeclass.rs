@@ -11,7 +11,10 @@ use std::{
     fmt,
 };
 
-use tablesolve::{Canonical, Config, ContextTransition, ResolutionContext, Transition, solve};
+use tablesolve::{
+    CallbackOutcome, Canonical, CanonicalizeOutcome, Config, ContextTransition, ResolutionContext,
+    Transition, solve,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Variable {
@@ -303,25 +306,29 @@ impl ResolutionContext for TypeClasses {
     fn canonicalize(
         &mut self,
         goal: Self::Goal,
-    ) -> Result<Canonical<Self::Key, Self::Rebase>, Self::Error> {
+    ) -> Result<CanonicalizeOutcome<Self::Key, Self::Rebase, Self::StopReason>, Self::Error> {
         let mut renaming = HashMap::new();
         let mut canonical_to_caller = Vec::new();
         let ty = canonicalize_type(&goal.ty, &mut renaming, &mut canonical_to_caller);
-        Ok(Canonical::new(
+        Ok(CanonicalizeOutcome::Continue(Canonical::new(
             Goal::new(goal.class, ty),
             Rebase {
                 canonical_to_caller,
             },
-        ))
+        )))
     }
 
-    fn clauses(&mut self, key: &Self::Key) -> Result<Vec<Self::Clause>, Self::Error> {
-        Ok(self
-            .instances
-            .iter()
-            .filter(|instance| instance.head.class == key.class)
-            .cloned()
-            .collect())
+    fn clauses(
+        &mut self,
+        key: &Self::Key,
+    ) -> Result<CallbackOutcome<Vec<Self::Clause>, Self::StopReason>, Self::Error> {
+        Ok(CallbackOutcome::Continue(
+            self.instances
+                .iter()
+                .filter(|instance| instance.head.class == key.class)
+                .cloned()
+                .collect(),
+        ))
     }
 
     fn apply_clause(

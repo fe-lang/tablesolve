@@ -7,7 +7,8 @@
 use std::{collections::HashMap, convert::Infallible};
 
 use tablesolve::{
-    Canonical, Completion, Config, ContextTransition, Report, ResolutionContext, Transition, solve,
+    CallbackOutcome, Canonical, CanonicalizeOutcome, Completion, Config, ContextTransition, Report,
+    ResolutionContext, Transition, solve,
 };
 
 type Atom = &'static str;
@@ -67,13 +68,18 @@ impl ResolutionContext for Horn {
     fn canonicalize(
         &mut self,
         goal: Self::Goal,
-    ) -> Result<Canonical<Self::Key, Self::Rebase>, Self::Error> {
+    ) -> Result<CanonicalizeOutcome<Self::Key, Self::Rebase, Self::StopReason>, Self::Error> {
         // Ground atoms are already canonical and need no caller mapping.
-        Ok(Canonical::new(goal, ()))
+        Ok(CanonicalizeOutcome::Continue(Canonical::new(goal, ())))
     }
 
-    fn clauses(&mut self, key: &Self::Key) -> Result<Vec<Self::Clause>, Self::Error> {
-        Ok(self.rules.get(key).cloned().unwrap_or_default())
+    fn clauses(
+        &mut self,
+        key: &Self::Key,
+    ) -> Result<CallbackOutcome<Vec<Self::Clause>, Self::StopReason>, Self::Error> {
+        Ok(CallbackOutcome::Continue(
+            self.rules.get(key).cloned().unwrap_or_default(),
+        ))
     }
 
     fn apply_clause(
@@ -133,8 +139,13 @@ fn print_report(label: &str, report: &Report<Atom, (), Infallible>) {
             println!("  saturated: not proved");
             // `answerless` is a proven failure graph only for this combination:
             // a saturated run with no root answer.
-            for table in &report.answerless {
-                println!("  {} waits on {:?}", table.key, table.waiting_on);
+            for table in report.answerless.as_dependency_graph().unwrap() {
+                for dependency in &table.waiting_on {
+                    println!(
+                        "  {} waits on {} ({} consumer(s))",
+                        table.key, dependency.subgoal, dependency.consumer_count,
+                    );
+                }
             }
         }
         Completion::Saturated => println!("  saturated: proved"),
@@ -174,5 +185,5 @@ fn main() {
 
     assert!(unproved.is_saturated());
     assert!(unproved.answers.is_empty());
-    assert_eq!(unproved.answerless.len(), 2);
+    assert_eq!(unproved.answerless.as_dependency_graph().unwrap().len(), 2);
 }
