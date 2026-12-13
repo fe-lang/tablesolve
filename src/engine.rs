@@ -1506,9 +1506,9 @@ where
                 self.produce_answer(parent_table_id, parent, answer, predecessor);
             }
             Transition::FinalAnswer(answer) => {
+                self.nodes[parent_table_id.0].completed = true;
                 self.produce_answer(parent_table_id, parent, answer, predecessor);
                 if self.completion.is_none() {
-                    self.nodes[parent_table_id.0].completed = true;
                     self.seal(vec![parent_table_id]);
                 }
             }
@@ -1675,7 +1675,9 @@ where
             }
         }
 
+        // A completed root needs none of the work that is left.
         if key == self.root
+            && !self.nodes[table_id.0].completed
             && let Some(limit) = self.config.limits.max_root_answers
             && self.table[&self.root].answers.len() >= limit
             && (!self.work.is_empty()

@@ -1223,6 +1223,15 @@ fn root_final_answer_ends_the_solve() {
         assert_eq!(report.completion, Completion::Saturated);
         assert_eq!(report.answers, [1]);
         assert_eq!(report.stats.clauses_tried, 1);
+
+        // A completed root leaves no answers for the limit to cut off.
+        let limits = Limits {
+            max_root_answers: Some(1),
+            ..Limits::default()
+        };
+        let Run { report, .. } = with_limits(&[vec![Final(1), Fact(2)]], mode, limits);
+        assert_eq!(report.completion, Completion::Saturated);
+        assert_eq!(report.answers, [1]);
     }
 }
 
