@@ -18,10 +18,14 @@ enum Rule {
     Fact(usize),
     /// Answer with `Transition::FinalAnswer`.
     Final(usize),
+    /// Answer with `Transition::DeferredAnswer`.
+    Deferred(usize),
     /// Answer each answer of the child.
     Stream(usize),
     /// Answer each answer of the child plus an offset, modulo `MODULUS`.
     Shift(usize, usize),
+    /// `Shift`, answering with `Transition::DeferredAnswer`.
+    DeferShift(usize, usize),
     /// Answer the size of the child's answer set.
     Count(usize),
     /// Collect the child, then collect it again and answer its size.
@@ -78,7 +82,10 @@ impl ResolutionContext for Program {
         Ok(match state {
             Fact(n) => Transition::Answer(n),
             Final(n) => Transition::FinalAnswer(n),
-            Stream(goal) | Shift(goal, _) => Transition::Suspend { goal, state },
+            Deferred(n) => Transition::DeferredAnswer(n),
+            Stream(goal) | Shift(goal, _) | DeferShift(goal, _) => {
+                Transition::Suspend { goal, state }
+            }
             Count(goal) | Twice(goal) | Unless(goal, _) | CollectThen(goal, _) => {
                 Transition::Collect { goal, state }
             }
@@ -92,17 +99,21 @@ impl ResolutionContext for Program {
         answer: usize,
         rebase: usize,
     ) -> Result<ContextTransition<Self>, Infallible> {
-        Ok(Transition::Answer(match state {
+        Ok(match state {
             Stream(child) => {
                 assert_eq!(child, rebase);
-                answer
+                Transition::Answer(answer)
             }
             Shift(child, offset) => {
                 assert_eq!(child, rebase);
-                (answer + offset) % MODULUS
+                Transition::Answer((answer + offset) % MODULUS)
+            }
+            DeferShift(child, offset) => {
+                assert_eq!(child, rebase);
+                Transition::DeferredAnswer((answer + offset) % MODULUS)
             }
             _ => unreachable!("only streams suspend"),
-        }))
+        })
     }
 
     fn resume_collected(
@@ -587,8 +598,8 @@ fn dependencies(rules: &[Vec<Rule>], table: usize) -> Vec<(usize, bool)> {
     rules[table]
         .iter()
         .flat_map(|rule| match *rule {
-            Fact(_) | Final(_) => vec![],
-            Stream(child) | Shift(child, _) => vec![(child, false)],
+            Fact(_) | Final(_) | Deferred(_) => vec![],
+            Stream(child) | Shift(child, _) | DeferShift(child, _) => vec![(child, false)],
             Count(child) | Twice(child) | Unless(child, None) => vec![(child, true)],
             CollectThen(first, second) => vec![(first, true), (second, false)],
             Unless(_, Some(_)) => unreachable!("the oracle needs static dependencies"),
@@ -648,10 +659,10 @@ fn oracle(rules: &[Vec<Rule>], root: usize) -> Option<Vec<BTreeSet<usize>>> {
             for &table in tables.iter().filter(|&&table| stratum[table] == level) {
                 for rule in &rules[table] {
                     let derived: Vec<usize> = match *rule {
-                        Fact(value) => vec![value],
+                        Fact(value) | Deferred(value) => vec![value],
                         Final(_) => unreachable!("the oracle has no final answers"),
                         Stream(child) => answers[child].iter().copied().collect(),
-                        Shift(child, offset) => answers[child]
+                        Shift(child, offset) | DeferShift(child, offset) => answers[child]
                             .iter()
                             .map(|answer| (answer + offset) % MODULUS)
                             .collect(),
@@ -1248,5 +1259,107 @@ fn collect_cycle_witness_lies_in_the_root_region() {
                 "{garbage} {mode:?}"
             );
         }
+    }
+}
+
+#[test]
+fn final_answer_discards_a_deferred_answer_in_either_order() {
+    for deferred_first in [false, true] {
+        let mut strands = vec![Final(5), Deferred(2)];
+        if deferred_first {
+            strands.reverse();
+        }
+        for mode in MODES {
+            let Run {
+                program,
+                report,
+                trace,
+            } = run(vec![vec![Count(1), Stream(1)], strands.clone()], mode);
+            assert_eq!(report.completion, Completion::Saturated);
+            assert_eq!(sorted(report.answers), [1, 5]);
+            assert_eq!(program.reads, [(0, 1, vec![5])]);
+            let table: Vec<_> = trace.answers.iter().filter(|a| a.0 == 1).collect();
+            assert_eq!(table.len(), 1);
+            assert_eq!(report.stats.deferred_answers, usize::from(deferred_first));
+        }
+    }
+}
+
+// 1 holds 2 and answers 1. Everything 1 enables through 2 and the root is
+// admitted before 2.
+#[test]
+fn deferred_answer_follows_everything_an_ordinary_answer_enables() {
+    for mode in MODES {
+        let Run { report, trace, .. } = run(
+            vec![
+                vec![Stream(2)],
+                vec![Deferred(2), Fact(1)],
+                vec![Shift(1, 4)],
+            ],
+            mode,
+        );
+        assert_eq!(report.completion, Completion::Saturated);
+        assert_eq!(report.answers, [5, 6]);
+        let admitted: Vec<_> = trace.answers.iter().map(|a| (a.0, a.2)).collect();
+        assert_eq!(admitted, [(1, 1), (2, 5), (0, 5), (1, 2), (2, 6), (0, 6)]);
+        // The deferred answer keeps its generator provenance.
+        assert_eq!(trace.answers[3].3, None);
+        assert_eq!(report.stats.deferred_answers, 1);
+    }
+}
+
+#[test]
+fn collector_waits_for_a_held_answer() {
+    for mode in MODES {
+        let Run {
+            program, report, ..
+        } = run(vec![vec![Count(1)], vec![Deferred(3), Fact(4)]], mode);
+        assert_eq!(report.completion, Completion::Saturated);
+        assert_eq!(program.reads, [(0, 1, vec![3, 4])]);
+        assert_eq!(report.answers, [2]);
+    }
+}
+
+// Each admitted answer of 0 holds the next one, for MODULUS rounds.
+#[test]
+fn deferred_answers_from_consumers_take_further_rounds() {
+    for mode in MODES {
+        let Run { report, .. } = run(vec![vec![Deferred(0), DeferShift(0, 1)]], mode);
+        assert_eq!(report.completion, Completion::Saturated);
+        assert_eq!(report.answers, (0..MODULUS).collect::<Vec<_>>());
+        assert_eq!(report.stats.deferred_answers, MODULUS + 1);
+        assert_eq!(report.stats.duplicate_answers, 1);
+
+        let Run { report, .. } = run(vec![vec![DeferShift(1, 1)], vec![Deferred(3)]], mode);
+        assert_eq!(report.completion, Completion::Saturated);
+        assert_eq!(report.answers, [4]);
+    }
+}
+
+#[test]
+fn stopped_solve_never_admits_held_answers() {
+    let rules = [vec![Deferred(3), Fact(4)]];
+    for mode in MODES {
+        let Run { report, .. } = with_limits(&rules, mode, Limits::default());
+        assert_eq!(report.answers, [4, 3]);
+
+        let max_steps = Some(1);
+        let limits = Limits {
+            max_steps,
+            ..Limits::default()
+        };
+        let Run { report, .. } = with_limits(&rules, mode, limits);
+        assert_eq!(report.completion, Completion::StepLimit { limit: 1 });
+        assert!(report.answers.is_empty());
+        assert_eq!(report.stats.deferred_answers, 1);
+
+        // A held answer is outstanding work for the root answer cutoff.
+        let limits = Limits {
+            max_root_answers: Some(1),
+            ..Limits::default()
+        };
+        let Run { report, .. } = with_limits(&rules, mode, limits);
+        assert_eq!(report.completion, Completion::RootAnswerLimit { limit: 1 });
+        assert_eq!(report.answers, [4]);
     }
 }

@@ -73,13 +73,13 @@ through `ResolutionContext::resume_collected`, with the subgoal's complete,
 deduplicated answer set, which may be empty. This expresses questions about a
 whole set, such as absence, priority between candidates, or uniqueness.
 
-A table is sealed when it has no queued work and every table it waits on is
-sealed, or when a final answer completes it (below). Sealing is incremental
-for acyclic dependencies. When work runs out while collectors wait, the
-engine seals the components that depend only on themselves through streaming
-edges, drains the work this releases, and repeats. A sealed table never
-receives another answer, and no collector is ever resumed with a partial set,
-whatever stops the solve.
+A table is sealed when it has no queued work or held deferred answer and
+every table it waits on is sealed, or when a final answer completes it
+(below). Sealing is incremental for acyclic dependencies. When work runs out
+while collectors wait, the engine seals the components that depend only on
+themselves through streaming edges, drains the work this releases, and
+repeats. A sealed table never receives another answer, and no collector is
+ever resumed with a partial set, whatever stops the solve.
 
 Collecting is stratified negation. If a collected table depends on its own
 collector, the engine does not guess. The solve ends with
@@ -93,6 +93,13 @@ completes the table: it is sealed at once, its remaining work is discarded,
 and tables that only completed tables wait on no longer matter. A strict cycle
 behind a completed table is not reported, and a solve is saturated as soon as
 the root table is sealed.
+
+`Transition::DeferredAnswer` is a weak answer that must not race the others.
+The engine holds it, and its table cannot seal meanwhile. When the work queue
+is empty, the held answers are admitted in the order produced, except those of
+completed tables, and the solve continues. Whether a final answer completes a
+table before its deferred answer is admitted therefore does not depend on
+scheduling. A stopped solve never admits held answers.
 
 ## Controlled stops
 

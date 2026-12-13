@@ -268,8 +268,8 @@ pub enum Transition<G, S, A, R> {
     /// The engine admits the answer as for [`Answer`](Self::Answer), then
     /// completes the table, even if the answer is a duplicate: the table
     /// admits no further answer and is sealed at once, its remaining work
-    /// is discarded, and tables that only it waits on no longer matter to
-    /// the solve.
+    /// and held [`DeferredAnswer`](Self::DeferredAnswer)s are discarded, and
+    /// tables that only it waits on no longer matter to the solve.
     ///
     /// The adapter must ensure that this answer makes every other answer of
     /// the table unobservable to its consumers and collectors; the engine
@@ -278,6 +278,19 @@ pub enum Transition<G, S, A, R> {
     /// answers sees 2 when that answer is admitted first, and 1 when it is
     /// discarded.
     FinalAnswer(A),
+    /// The branch has proved its ancestor goal with an answer that is
+    /// admitted only when no other work remains.
+    ///
+    /// The engine holds the answer, and its table cannot seal while it is
+    /// held. When the work queue is empty, every held answer is admitted, in
+    /// the order produced, as for [`Answer`](Self::Answer), unless its table
+    /// was completed by a [`FinalAnswer`](Self::FinalAnswer) meanwhile, and
+    /// the solve continues. For an adapter that meets the `FinalAnswer`
+    /// obligation, which ordinary and final answers exist when the queue
+    /// empties does not depend on scheduling, so neither does whether a
+    /// deferred answer is discarded. A stopped solve never admits held
+    /// answers.
+    DeferredAnswer(A),
     /// The branch depends on another goal and must be resumed for each answer.
     ///
     /// `goal` must have every substitution/unification accumulated in `state`
@@ -295,8 +308,8 @@ pub enum Transition<G, S, A, R> {
     ///
     /// `goal` follows the same rules as for [`Suspend`](Self::Suspend). The
     /// engine calls [`ResolutionContext::resume_collected`] once, after the
-    /// goal's table is sealed: it has no queued work and every table it waits
-    /// on is sealed, or it was completed by a
+    /// goal's table is sealed: it has no queued work, no held deferred
+    /// answer, and every table it waits on is sealed, or it was completed by a
     /// [`FinalAnswer`](Self::FinalAnswer). A sealed table never receives
     /// another answer. The set may be empty, so a collector can decide
     /// absence, priority, or uniqueness. A collected table on a cycle through
@@ -357,9 +370,9 @@ pub struct Limits {
     /// if canonical answer identity matches final candidate identity, rebasing
     /// preserves it, and no later priority/coherence phase can discard or
     /// prefer answers. It also makes the returned answer subset scheduler-
-    /// dependent. Collectors waiting on open tables count as outstanding
-    /// work, and the cutoff never seals a table, so a collector is never
-    /// resumed with a truncated set.
+    /// dependent. Collectors waiting on open tables and held deferred
+    /// answers count as outstanding work, and the cutoff never seals a
+    /// table, so a collector is never resumed with a truncated set.
     pub max_root_answers: Option<usize>,
     /// Maximum number of queued generator, resumption, and collection work
     /// items. This bounds a single answer's fan-out before the step limit can
@@ -508,6 +521,9 @@ pub struct Stats {
     pub answers_added: usize,
     /// Number of candidate answers rejected by answer-key deduplication.
     pub duplicate_answers: usize,
+    /// Number of answers held by [`Transition::DeferredAnswer`], whether or
+    /// not they were later admitted.
+    pub deferred_answers: usize,
     /// Largest number of generator, resumption, and collection work items
     /// queued at once.
     pub max_pending_work: usize,
@@ -1010,6 +1026,9 @@ where
     table_order: Vec<C::Key>,
     nodes: Vec<Node<C>>,
     work: WorkQueues<C>,
+    // Deferred answers in the order produced, each holding a pending count
+    // on its table.
+    held: VecDeque<HeldAnswer<C>>,
     completion: Option<Completion<C::StopReason>>,
     stats: Stats,
     next_table_id: usize,
@@ -1039,6 +1058,7 @@ where
             table_order: Vec::new(),
             nodes: Vec::new(),
             work: WorkQueues::new(config.scheduling),
+            held: VecDeque::new(),
             completion: None,
             stats: Stats::default(),
             next_table_id: 0,
@@ -1052,6 +1072,27 @@ where
         // final, and any work left belongs to tables it no longer needs.
         while self.completion.is_none() && !self.nodes[0].sealed {
             if self.work.is_empty() {
+                // Nothing else can happen, so admit the held answers, all of
+                // them before any of their tables is released.
+                if !self.held.is_empty() {
+                    let tables: Vec<_> = self.held.iter().map(|held| held.table_id).collect();
+                    while self.completion.is_none()
+                        && let Some(held) = self.held.pop_front()
+                    {
+                        if !self.nodes[held.table_id.0].completed {
+                            self.produce_answer(
+                                held.table_id,
+                                held.key,
+                                held.answer,
+                                held.produced_by,
+                            );
+                        }
+                    }
+                    for table_id in tables {
+                        self.release(table_id);
+                    }
+                    continue;
+                }
                 // Without parked collectors nothing waits for a seal, and the
                 // remaining open tables are saturated positive cycles.
                 if self.stats.collects_registered
@@ -1094,11 +1135,7 @@ where
             }
             // The item has queued its successors and registered its
             // dependencies, so it is safe to release its pending count.
-            let node = &mut self.nodes[destination.0];
-            node.pending -= 1;
-            if node.pending == 0 && !node.sealed && self.completion.is_none() {
-                self.seal(vec![destination]);
-            }
+            self.release(destination);
         }
         if self.completion.is_none()
             && let Some(reason) = self.context.check_stop()
@@ -1106,6 +1143,14 @@ where
             self.stop(Completion::Adapter(reason));
         }
         Ok(())
+    }
+
+    fn release(&mut self, id: TableId) {
+        let node = &mut self.nodes[id.0];
+        node.pending -= 1;
+        if node.pending == 0 && !node.sealed && self.completion.is_none() {
+            self.seal(vec![id]);
+        }
     }
 
     // Seal `ready`, then every parent left with no pending count. All of
@@ -1133,16 +1178,16 @@ where
         }
     }
 
-    // Called only when the queue is empty and the root is open, so every
-    // open table's pending count is its dependencies on open tables. Only
-    // the open tables the root reaches through open tables matter: the rest
-    // are waited on only by completed tables. An iterative Kosaraju pass
-    // over that region finds the components with no open dependency outside
-    // themselves: a depth-first pass over parent edges finishes sinks last,
-    // so the pass over child edges in reverse finishing order meets each
-    // sink component before anything that depends on it. Return the sinks
-    // without an internal collect edge. If every sink has one, return a
-    // closed path through it.
+    // Called only when the queue is empty, nothing is held, and the root is
+    // open, so every open table's pending count is its dependencies on open
+    // tables. Only the open tables the root reaches through open tables
+    // matter: the rest are waited on only by completed tables. An iterative
+    // Kosaraju pass over that region finds the components with no open
+    // dependency outside themselves: a depth-first pass over parent edges
+    // finishes sinks last, so the pass over child edges in reverse finishing
+    // order meets each sink component before anything that depends on it.
+    // Return the sinks without an internal collect edge. If every sink has
+    // one, return a closed path through it.
     fn positive_sinks(&mut self) -> Result<Vec<TableId>, Completion<C::StopReason>> {
         self.stats.scc_scans += 1;
         let nodes = &self.nodes;
@@ -1467,6 +1512,16 @@ where
                     self.seal(vec![parent_table_id]);
                 }
             }
+            Transition::DeferredAnswer(answer) => {
+                self.stats.deferred_answers += 1;
+                self.nodes[parent_table_id.0].pending += 1;
+                self.held.push_back(HeldAnswer {
+                    table_id: parent_table_id,
+                    key: parent,
+                    answer,
+                    produced_by: predecessor,
+                });
+            }
             Transition::Suspend { goal, state } | Transition::Collect { goal, state } => {
                 let (canonical, callback_stop) = self.context.canonicalize(goal)?.into_parts();
                 let Canonical { key, rebase } = canonical;
@@ -1624,6 +1679,7 @@ where
             && let Some(limit) = self.config.limits.max_root_answers
             && self.table[&self.root].answers.len() >= limit
             && (!self.work.is_empty()
+                || !self.held.is_empty()
                 || self.stats.collects_registered
                     > self.stats.collects_resumed + self.stats.collects_discarded)
         {
@@ -1757,7 +1813,8 @@ where
     C: ResolutionContext,
 {
     // Queued or executing work items for this table, plus one per
-    // registration on a table that was open when it was registered.
+    // registration on a table that was open when it was registered, plus
+    // one per held deferred answer.
     pending: usize,
     sealed: bool,
     // Sealed by a final answer, possibly with pending work, which is
@@ -1819,6 +1876,16 @@ where
             value: self.value.clone(),
         }
     }
+}
+
+struct HeldAnswer<C>
+where
+    C: ResolutionContext,
+{
+    table_id: TableId,
+    key: C::Key,
+    answer: C::Answer,
+    produced_by: Option<ResumeProvenance>,
 }
 
 struct GeneratorNode<C>
