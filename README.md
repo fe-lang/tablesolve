@@ -41,9 +41,10 @@ set does not prove that resolution failed.
 
 1. canonicalize a caller-local goal into a hashable table key;
 2. enumerate applicable clauses in language-defined order;
-3. match a clause and either reject, answer, suspend, or request an incomplete
-   stop;
-4. resume suspended state with a tabled subgoal answer;
+3. match a clause and either reject, answer, suspend, collect, or request an
+   incomplete stop;
+4. resume suspended state with a tabled subgoal answer, or collecting state
+   with a subgoal's complete answer set;
 5. map root answers back to caller coordinates;
 6. derive a hashable answer identity for duplicate elimination; and
 7. cooperatively poll language-specific bounds or cancellation.
@@ -63,6 +64,27 @@ by its branch and must use the caller coordinates captured by its `State`.
 `Rebase` must map the canonical subgoal's answers back into exactly those
 coordinates. Returning a stale pre-unification goal can make table sharing or
 candidate indexing unsound; the engine cannot check this adapter invariant.
+
+## Collecting complete answer sets
+
+`Transition::Suspend` streams: the branch is resumed once per subgoal answer,
+as answers arrive. `Transition::Collect` waits: the branch is resumed once,
+through `ResolutionContext::resume_collected`, with the subgoal's complete,
+deduplicated answer set, which may be empty. This expresses questions about a
+whole set, such as absence, priority between candidates, or uniqueness.
+
+A table is sealed when it has no queued work and every table it waits on is
+sealed. Sealing is incremental for acyclic dependencies. When work runs out
+while collectors wait, the engine seals the components that depend only on
+themselves through streaming edges, drains the work this releases, and
+repeats. A sealed table never receives another answer, and no collector is
+ever resumed with a partial set, whatever stops the solve.
+
+Collecting is stratified negation. If a collected table depends on its own
+collector, the engine does not guess. The solve ends with
+`Completion::CollectCycle`, whose witness is a closed dependency path through a
+collecting edge. Adapters that never collect need not implement
+`resume_collected`, and never pay for dependency-graph scans.
 
 ## Controlled stops
 
@@ -84,7 +106,7 @@ intentionally incomplete.
 The engine does not format user-facing errors. `Report` instead exposes:
 
 - an explicit completion reason (saturated, requested answer cutoff, step,
-  table, or pending-work limit, or an adapter-defined stop);
+  table, or pending-work limit, a collect cycle, or an adapter-defined stop);
 - stable counters;
 - root answers; and
 - optional answerless diagnostics (`answerless`).
@@ -102,8 +124,8 @@ Pass `options` to `solve_with_options` or
 `solve_with_observer_and_options`. `AnswerlessReport::Omitted` is deliberately
 different from a collected but empty `DependencyGraph`. Omitting the graph does
 not change exploration, answers, completion, statistics, or observer events.
-Each deduplicated dependency edge includes `consumer_count`; this is an
-aggregate count, not continuation lineage. The graph is a proven failure graph
+Each deduplicated dependency edge includes `consumer_count` and
+`collector_count`; these are aggregate counts, not continuation lineage. The graph is a proven failure graph
 only when `Report::proves_no_answer()` is true. Otherwise it is a partial
 snapshot that may include failed alternatives beside successful proofs.
 
@@ -113,7 +135,9 @@ and answers. `TableId`, `ConsumerId`, and `AnswerId` are opaque correlation
 tokens scoped to one solve; they are not persistent identities or stable across
 schedulers. Suspension events identify their parent and subgoal tables and, for
 continuations, the exact consumer-answer pair that produced the next branch.
-Resume attempts and rejections carry that same pair. Event references are valid
+Resume attempts and rejections carry that same pair. Collectors are reported
+by the same suspension events, flagged as collecting, and their resumption by
+collect attempt and rejection events. Event references are valid
 only during the observer callback, so an observer that needs a durable trace
 must retain its own diagnostic data. `Report` does not retain `State` or
 `Rebase` values.
@@ -125,8 +149,8 @@ without coupling the engine to a diagnostics framework.
 
 `Scheduling::DepthFirst` follows the paper's two-stack control policy.
 `Scheduling::Fair` provides the single FIFO worklist used by some compiler
-implementations. They reach the same saturated set only for a positive,
-monotone, finite adapter satisfying the documented correctness contract; answer
+implementations. They reach the same saturated set only for a monotone,
+finite, stratified adapter satisfying the documented correctness contract; answer
 order differs, and a root-answer cutoff makes the returned subset scheduler-
 dependent. Tabling terminates under the paper's bounded term-size assumption
 plus finite continuation/answer-key conditions. The default configuration also
