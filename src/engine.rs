@@ -262,6 +262,22 @@ pub enum Transition<G, S, A, R> {
     Reject,
     /// The branch has proved its ancestor goal.
     Answer(A),
+    /// The branch has proved its ancestor goal, and no other answer of that
+    /// goal's table can be observed.
+    ///
+    /// The engine admits the answer as for [`Answer`](Self::Answer), then
+    /// completes the table, even if the answer is a duplicate: the table
+    /// admits no further answer and is sealed at once, its remaining work
+    /// is discarded, and tables that only it waits on no longer matter to
+    /// the solve.
+    ///
+    /// The adapter must ensure that this answer makes every other answer of
+    /// the table unobservable to its consumers and collectors; the engine
+    /// cannot check it. Otherwise the result depends on scheduling: if the
+    /// table also has another answer, a collector that counts the table's
+    /// answers sees 2 when that answer is admitted first, and 1 when it is
+    /// discarded.
+    FinalAnswer(A),
     /// The branch depends on another goal and must be resumed for each answer.
     ///
     /// `goal` must have every substitution/unification accumulated in `state`
@@ -280,11 +296,14 @@ pub enum Transition<G, S, A, R> {
     /// `goal` follows the same rules as for [`Suspend`](Self::Suspend). The
     /// engine calls [`ResolutionContext::resume_collected`] once, after the
     /// goal's table is sealed: it has no queued work and every table it waits
-    /// on is sealed. A sealed table never receives another answer. The set may
-    /// be empty, so a collector can decide absence, priority, or uniqueness.
-    /// A collected table on a cycle through its collector stops the solve
-    /// with [`Completion::CollectCycle`]. An incomplete solve can leave a
-    /// registration unresumed, but never resumes one with a partial set.
+    /// on is sealed, or it was completed by a
+    /// [`FinalAnswer`](Self::FinalAnswer). A sealed table never receives
+    /// another answer. The set may be empty, so a collector can decide
+    /// absence, priority, or uniqueness. A collected table on a cycle through
+    /// its collector stops the solve with [`Completion::CollectCycle`] if the
+    /// root still needs it. An incomplete solve can leave a registration
+    /// unresumed, but never resumes one with a partial set. A collector
+    /// registered by a completed table is discarded.
     Collect {
         /// Next caller-local goal whose complete answer set this branch needs.
         goal: G,
@@ -402,8 +421,10 @@ impl Default for Config {
 /// Why the engine stopped.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Completion<R> {
-    /// All scheduled generators and consumers reached a fixpoint, and every
-    /// collector was resumed with a complete answer set.
+    /// The root table was sealed, or all scheduled generators and consumers
+    /// reached a fixpoint. Every collector was resumed with a complete answer
+    /// set, except those of tables that the root reaches only through tables
+    /// completed by [`Transition::FinalAnswer`].
     Saturated,
     /// Enough root answers were found for the caller's requested classification.
     RootAnswerLimit {
@@ -476,6 +497,9 @@ pub struct Stats {
     pub collects_registered: usize,
     /// Number of complete answer sets passed to the adapter.
     pub collects_resumed: usize,
+    /// Number of queued collections discarded because their parent table was
+    /// completed by [`Transition::FinalAnswer`].
+    pub collects_discarded: usize,
     /// Number of dependency-graph scans run while collectors waited.
     pub scc_scans: usize,
     /// Number of nodes and edges visited by those scans.
@@ -1024,11 +1048,15 @@ where
     }
 
     fn run(&mut self) -> Result<(), C::Error> {
-        while self.completion.is_none() {
+        // The root is the first table. Once it is sealed its answers are
+        // final, and any work left belongs to tables it no longer needs.
+        while self.completion.is_none() && !self.nodes[0].sealed {
             if self.work.is_empty() {
                 // Without parked collectors nothing waits for a seal, and the
                 // remaining open tables are saturated positive cycles.
-                if self.stats.collects_registered == self.stats.collects_resumed {
+                if self.stats.collects_registered
+                    == self.stats.collects_resumed + self.stats.collects_discarded
+                {
                     break;
                 }
                 match self.positive_sinks() {
@@ -1037,32 +1065,38 @@ where
                 }
                 continue;
             }
-            if let Some(reason) = self.context.check_stop() {
-                self.stop(Completion::Adapter(reason));
-                break;
-            }
-            if let Some(limit) = self.config.limits.max_steps
-                && self.stats.steps >= limit
-            {
-                self.stop(Completion::StepLimit { limit });
-                break;
-            }
 
             let item = self.work.pop().expect("non-empty work queues");
-            self.stats.steps += 1;
             let destination = item.destination();
-            match item {
-                WorkItem::Generator(node) => self.step_generator(node)?,
-                WorkItem::Resume { consumer, answer } => {
-                    self.step_consumer(consumer, answer)?;
+            // A completed table admits no answer, so its work is dropped
+            // without a step.
+            if self.nodes[destination.0].completed {
+                self.stats.collects_discarded += usize::from(matches!(item, WorkItem::Collect(_)));
+            } else {
+                if let Some(reason) = self.context.check_stop() {
+                    self.stop(Completion::Adapter(reason));
+                    break;
                 }
-                WorkItem::Collect(consumer) => self.step_collector(consumer)?,
+                if let Some(limit) = self.config.limits.max_steps
+                    && self.stats.steps >= limit
+                {
+                    self.stop(Completion::StepLimit { limit });
+                    break;
+                }
+                self.stats.steps += 1;
+                match item {
+                    WorkItem::Generator(node) => self.step_generator(node)?,
+                    WorkItem::Resume { consumer, answer } => {
+                        self.step_consumer(consumer, answer)?;
+                    }
+                    WorkItem::Collect(consumer) => self.step_collector(consumer)?,
+                }
             }
             // The item has queued its successors and registered its
             // dependencies, so it is safe to release its pending count.
             let node = &mut self.nodes[destination.0];
             node.pending -= 1;
-            if node.pending == 0 && self.completion.is_none() {
+            if node.pending == 0 && !node.sealed && self.completion.is_none() {
                 self.seal(vec![destination]);
             }
         }
@@ -1099,14 +1133,16 @@ where
         }
     }
 
-    // Called only when the queue is empty, so every open table's pending
-    // count is its dependencies on open tables. An iterative Kosaraju pass
-    // over the open tables finds the components with no open dependency
-    // outside themselves: a depth-first pass over parent edges finishes
-    // sinks last, so the pass over child edges in reverse finishing order
-    // meets each sink component before anything that depends on it. Return
-    // the sinks without an internal collect edge. If every sink has one,
-    // return a closed path through it.
+    // Called only when the queue is empty and the root is open, so every
+    // open table's pending count is its dependencies on open tables. Only
+    // the open tables the root reaches through open tables matter: the rest
+    // are waited on only by completed tables. An iterative Kosaraju pass
+    // over that region finds the components with no open dependency outside
+    // themselves: a depth-first pass over parent edges finishes sinks last,
+    // so the pass over child edges in reverse finishing order meets each
+    // sink component before anything that depends on it. Return the sinks
+    // without an internal collect edge. If every sink has one, return a
+    // closed path through it.
     fn positive_sinks(&mut self) -> Result<Vec<TableId>, Completion<C::StopReason>> {
         self.stats.scc_scans += 1;
         let nodes = &self.nodes;
@@ -1127,20 +1163,34 @@ where
             Ok(())
         };
 
-        let mut seen = vec![false; nodes.len()];
+        // The region the root reaches. The first Kosaraju pass clears each
+        // table as it visits it.
+        let mut unvisited = vec![false; nodes.len()];
+        unvisited[0] = true;
+        let mut stack = vec![TableId(0)];
+        while let Some(id) = stack.pop() {
+            for &(child, _) in &nodes[id.0].children {
+                visit()?;
+                if !nodes[child.0].sealed && !unvisited[child.0] {
+                    unvisited[child.0] = true;
+                    stack.push(child);
+                }
+            }
+        }
+
         let mut order = Vec::new();
         for (index, node) in nodes.iter().enumerate() {
             visit()?;
-            if node.sealed || seen[index] {
+            if !unvisited[index] {
                 continue;
             }
-            seen[index] = true;
+            unvisited[index] = false;
             let mut stack = vec![(TableId(index), node.parents.iter())];
             while let Some((id, parents)) = stack.last_mut() {
                 if let Some(&parent) = parents.next() {
                     visit()?;
-                    if !nodes[parent.0].sealed && !seen[parent.0] {
-                        seen[parent.0] = true;
+                    if unvisited[parent.0] {
+                        unvisited[parent.0] = false;
                         stack.push((parent, nodes[parent.0].parents.iter()));
                     }
                 } else {
@@ -1194,7 +1244,7 @@ where
 
         // Every sink needs one of its own collections. Close the collect
         // edge with a path back to its parent inside the component.
-        let (parent, child) = blocked.expect("parked collectors leave an open sink");
+        let (parent, child) = blocked.expect("the open root's region has a sink");
         let mut previous = vec![None; nodes.len()];
         let mut stack = vec![child];
         while let Some(id) = stack.pop() {
@@ -1259,6 +1309,7 @@ where
         self.nodes.push(Node {
             pending: 0,
             sealed: false,
+            completed: false,
             parents: Vec::new(),
             children: Vec::new(),
             parked: Vec::new(),
@@ -1408,6 +1459,13 @@ where
             Transition::Reject => unreachable!("rejections are handled by the producing step"),
             Transition::Answer(answer) => {
                 self.produce_answer(parent_table_id, parent, answer, predecessor);
+            }
+            Transition::FinalAnswer(answer) => {
+                self.produce_answer(parent_table_id, parent, answer, predecessor);
+                if self.completion.is_none() {
+                    self.nodes[parent_table_id.0].completed = true;
+                    self.seal(vec![parent_table_id]);
+                }
             }
             Transition::Suspend { goal, state } | Transition::Collect { goal, state } => {
                 let (canonical, callback_stop) = self.context.canonicalize(goal)?.into_parts();
@@ -1566,7 +1624,8 @@ where
             && let Some(limit) = self.config.limits.max_root_answers
             && self.table[&self.root].answers.len() >= limit
             && (!self.work.is_empty()
-                || self.stats.collects_registered > self.stats.collects_resumed)
+                || self.stats.collects_registered
+                    > self.stats.collects_resumed + self.stats.collects_discarded)
         {
             self.stop(Completion::RootAnswerLimit { limit });
         }
@@ -1701,6 +1760,9 @@ where
     // registration on a table that was open when it was registered.
     pending: usize,
     sealed: bool,
+    // Sealed by a final answer, possibly with pending work, which is
+    // discarded.
+    completed: bool,
     // One entry per registration made on this table while it was open.
     // Cleared when this table seals.
     parents: Vec<TableId>,

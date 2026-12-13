@@ -16,6 +16,8 @@ const MODULUS: usize = 8;
 #[derive(Clone, Copy, Debug)]
 enum Rule {
     Fact(usize),
+    /// Answer with `Transition::FinalAnswer`.
+    Final(usize),
     /// Answer each answer of the child.
     Stream(usize),
     /// Answer each answer of the child plus an offset, modulo `MODULUS`.
@@ -75,6 +77,7 @@ impl ResolutionContext for Program {
     ) -> Result<ContextTransition<Self>, Infallible> {
         Ok(match state {
             Fact(n) => Transition::Answer(n),
+            Final(n) => Transition::FinalAnswer(n),
             Stream(goal) | Shift(goal, _) => Transition::Suspend { goal, state },
             Count(goal) | Twice(goal) | Unless(goal, _) | CollectThen(goal, _) => {
                 Transition::Collect { goal, state }
@@ -247,12 +250,13 @@ fn solve_program(
     for (consumer, _, _) in &trace.collect_attempts {
         assert!(resumed.insert(*consumer));
     }
-    assert_eq!(resumed.len(), report.stats.collects_resumed);
-    if report.answers_complete() {
-        assert_eq!(
-            report.stats.collects_registered,
-            report.stats.collects_resumed
-        );
+    let stats = report.stats;
+    assert_eq!(resumed.len(), stats.collects_resumed);
+    assert!(stats.collects_resumed + stats.collects_discarded <= stats.collects_registered);
+    // A completed table can leave collectors parked or queued.
+    let completes = rules.iter().flatten().any(|rule| matches!(rule, Final(_)));
+    if report.answers_complete() && !completes {
+        assert_eq!(stats.collects_registered, stats.collects_resumed);
     }
     if let Completion::CollectCycle { witness } = &report.completion {
         assert_closed(witness);
@@ -583,7 +587,7 @@ fn dependencies(rules: &[Vec<Rule>], table: usize) -> Vec<(usize, bool)> {
     rules[table]
         .iter()
         .flat_map(|rule| match *rule {
-            Fact(_) => vec![],
+            Fact(_) | Final(_) => vec![],
             Stream(child) | Shift(child, _) => vec![(child, false)],
             Count(child) | Twice(child) | Unless(child, None) => vec![(child, true)],
             CollectThen(first, second) => vec![(first, true), (second, false)],
@@ -645,6 +649,7 @@ fn oracle(rules: &[Vec<Rule>], root: usize) -> Option<Vec<BTreeSet<usize>>> {
                 for rule in &rules[table] {
                     let derived: Vec<usize> = match *rule {
                         Fact(value) => vec![value],
+                        Final(_) => unreachable!("the oracle has no final answers"),
                         Stream(child) => answers[child].iter().copied().collect(),
                         Shift(child, offset) => answers[child]
                             .iter()
@@ -1090,5 +1095,158 @@ fn self_streaming_collect_chain_scans_once_per_table() {
         assert_eq!(report.answers, [1]);
         assert_eq!(report.stats.scc_scans, depth);
         assert!(report.stats.scc_visits > depth * depth);
+    }
+}
+
+// 0 collects 1, 1 streams 2, and 2 answers at once while its other strand
+// collects 0. A final answer makes that strand redundant; an ordinary answer
+// leaves a collect cycle.
+#[test]
+fn final_answer_drops_a_redundant_strand_on_a_collect_cycle() {
+    for second in [false, true] {
+        let mut strands = vec![Final(5), Count(0)];
+        if second {
+            strands.reverse();
+        }
+        let rules = vec![vec![Count(1)], vec![Stream(2)], strands.clone()];
+        for mode in MODES {
+            let Run {
+                program, report, ..
+            } = run(rules.clone(), mode);
+            assert_eq!(report.completion, Completion::Saturated);
+            assert_eq!(report.answers, [1]);
+            assert_eq!(program.reads, [(0, 1, vec![5])]);
+        }
+
+        let strands = strands
+            .into_iter()
+            .map(|rule| if let Final(n) = rule { Fact(n) } else { rule })
+            .collect();
+        strict_cycle(
+            vec![vec![Count(1)], vec![Stream(2)], strands],
+            &[(0, 1, true), (1, 2, false), (2, 0, true)],
+        );
+    }
+}
+
+// The root's collector parks on 1, which completes and then has a clause left.
+// The root then streams 1, registering after completion.
+#[test]
+fn completed_table_resumes_collectors_and_replays_to_late_consumers() {
+    for mode in MODES {
+        let Run {
+            program, report, ..
+        } = run(
+            vec![vec![CollectThen(1, 1)], vec![Fact(3), Final(4), Fact(6)]],
+            mode,
+        );
+        assert_eq!(report.completion, Completion::Saturated);
+        assert_eq!(program.reads, [(0, 1, vec![3, 4])]);
+        assert_eq!(sorted(report.answers), [5, 6]);
+        assert_eq!(report.stats.resumptions, 2);
+        assert_eq!(report.stats.clauses_tried, 3);
+    }
+}
+
+#[test]
+fn completed_table_discards_its_queued_work() {
+    for mode in MODES {
+        let Run { report, trace, .. } = run(
+            vec![vec![Stream(1), Fact(7)], vec![Final(1), Fact(2)]],
+            mode,
+        );
+        assert_eq!(report.completion, Completion::Saturated);
+        assert_eq!(sorted(report.answers), [1, 7]);
+        assert_eq!(report.stats.clauses_tried, 3);
+        let table_answers: Vec<_> = trace.answers.iter().filter(|a| a.0 == 1).collect();
+        assert_eq!(table_answers.len(), 1);
+    }
+}
+
+#[test]
+fn duplicate_final_answer_completes_the_table() {
+    for mode in MODES {
+        let Run {
+            program, report, ..
+        } = run(vec![vec![Count(1)], vec![Fact(4), Final(4), Fact(6)]], mode);
+        assert_eq!(report.answers, [1]);
+        assert_eq!(program.reads, [(0, 1, vec![4])]);
+        assert_eq!(report.stats.duplicate_answers, 1);
+    }
+}
+
+// 1 collects 2 and then completes, so it no longer waits for 2. In Fair
+// order the collection is queued when 1 completes and is discarded; the root
+// streams from itself, so it stays open, and nothing is left to scan.
+#[test]
+fn discarded_collections_do_not_count_as_waiting() {
+    for mode in MODES {
+        let Run { report, .. } = run(
+            vec![
+                vec![Stream(0), Stream(1)],
+                vec![Count(2), Final(1)],
+                vec![Fact(1)],
+            ],
+            mode,
+        );
+        assert_eq!(report.completion, Completion::Saturated);
+        assert_eq!(report.answers, [1]);
+        let stats = report.stats;
+        assert_eq!(stats.scc_scans, 0);
+        assert_eq!(stats.collects_registered, 1);
+        assert_eq!(
+            stats.collects_resumed + stats.collects_discarded,
+            stats.collects_registered
+        );
+        assert_eq!(
+            stats.collects_discarded,
+            usize::from(mode == Scheduling::Fair)
+        );
+    }
+}
+
+#[test]
+fn root_final_answer_ends_the_solve() {
+    for mode in MODES {
+        let Run { report, .. } = run(vec![vec![Final(1), Count(0), Fact(2)]], mode);
+        assert_eq!(report.completion, Completion::Saturated);
+        assert_eq!(report.answers, [1]);
+        assert_eq!(report.stats.clauses_tried, 1);
+    }
+}
+
+// 2 collects itself, and only the completed 1 waits on it.
+#[test]
+fn strict_cycle_behind_a_completed_table_is_ignored() {
+    for mode in MODES {
+        let Run { report, .. } = run(
+            vec![vec![Stream(1)], vec![Count(2), Final(5)], vec![Count(2)]],
+            mode,
+        );
+        assert_eq!(report.completion, Completion::Saturated);
+        assert_eq!(report.answers, [5]);
+    }
+}
+
+// Two strict self-cycles: `garbage` only behind the completed 1, `needed`
+// streamed by the root. The witness is the one the root needs, whichever
+// table is created first.
+#[test]
+fn collect_cycle_witness_lies_in_the_root_region() {
+    for (garbage, needed) in [(2, 3), (3, 2)] {
+        let mut rules = vec![vec![]; 4];
+        rules[0] = vec![Stream(1), Stream(needed)];
+        rules[1] = vec![Count(garbage), Final(5)];
+        rules[garbage] = vec![Count(garbage)];
+        rules[needed] = vec![Count(needed)];
+        for mode in MODES {
+            let Run { report, trace, .. } = run(rules.clone(), mode);
+            assert_eq!(report.answers, [5]);
+            assert_eq!(
+                trace.witness(&report.completion),
+                Some(vec![(needed, needed, true)]),
+                "{garbage} {mode:?}"
+            );
+        }
     }
 }

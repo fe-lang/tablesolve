@@ -74,17 +74,25 @@ deduplicated answer set, which may be empty. This expresses questions about a
 whole set, such as absence, priority between candidates, or uniqueness.
 
 A table is sealed when it has no queued work and every table it waits on is
-sealed. Sealing is incremental for acyclic dependencies. When work runs out
-while collectors wait, the engine seals the components that depend only on
-themselves through streaming edges, drains the work this releases, and
-repeats. A sealed table never receives another answer, and no collector is
-ever resumed with a partial set, whatever stops the solve.
+sealed, or when a final answer completes it (below). Sealing is incremental
+for acyclic dependencies. When work runs out while collectors wait, the
+engine seals the components that depend only on themselves through streaming
+edges, drains the work this releases, and repeats. A sealed table never
+receives another answer, and no collector is ever resumed with a partial set,
+whatever stops the solve.
 
 Collecting is stratified negation. If a collected table depends on its own
 collector, the engine does not guess. The solve ends with
 `Completion::CollectCycle`, whose witness is a closed dependency path through a
 collecting edge. Adapters that never collect need not implement
 `resume_collected`, and never pay for dependency-graph scans.
+
+`Transition::FinalAnswer` is an answer that makes every other answer of its
+table unobservable, which the adapter must guarantee. The engine admits it and
+completes the table: it is sealed at once, its remaining work is discarded,
+and tables that only completed tables wait on no longer matter. A strict cycle
+behind a completed table is not reported, and a solve is saturated as soon as
+the root table is sealed.
 
 ## Controlled stops
 
