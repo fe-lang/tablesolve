@@ -1391,7 +1391,7 @@ impl Observer<Horn> for ProvenanceTrace {
                 ..
             } => self.resume_attempts.push(ResumeProvenance {
                 consumer: consumer_id,
-                answer: answer_id,
+                answer: Some(answer_id),
             }),
             Event::AnswerAdded {
                 table_id,
@@ -1424,7 +1424,7 @@ impl Observer<RejectingContext> for RejectionTrace {
             } => self.attempts.push((
                 ResumeProvenance {
                     consumer: consumer_id,
-                    answer: answer_id,
+                    answer: Some(answer_id),
                 },
                 parent_table_id,
                 subgoal_table_id,
@@ -1438,7 +1438,7 @@ impl Observer<RejectingContext> for RejectionTrace {
             } => self.rejections.push((
                 ResumeProvenance {
                     consumer: consumer_id,
-                    answer: answer_id,
+                    answer: Some(answer_id),
                 },
                 parent_table_id,
                 subgoal_table_id,
@@ -1620,7 +1620,7 @@ fn installing_an_observer_does_not_change_the_report_or_stats() {
     let suspension = trace.suspensions[0];
     let resume = trace.resume_attempts[0];
     assert_eq!(trace.answer_additions[0].0, suspension.subgoal_table_id);
-    assert_eq!(trace.answer_additions[0].1, resume.answer);
+    assert_eq!(Some(trace.answer_additions[0].1), resume.answer);
     assert_eq!(trace.answer_additions[0].2, None);
     assert_eq!(trace.answer_additions[1].0, suspension.parent_table_id);
     assert_eq!(trace.answer_additions[1].2, Some(resume));
